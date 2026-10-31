@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Inject trace-origin.js into Intune Company Portal and every process it runs.
+"""Drive the MAM flow from Teams and hook Company Portal as it wakes up.
 
-The origin provider lives in omadm_client_process, a process the app asks the
-system to start. Rather than gating spawns device-wide (which intercepts every
-shell command on the phone and stalls each one), this spawns the app, injects,
-then polls the process list and injects into any matching process that appeared
-later. Arriving after onCreate is fine: the script falls back to the known
-aggregator class name.
+Teams holds only MAM client stubs, so there is nothing to hook there. The
+implementation, and the conditional launch UI, live in Company Portal. The
+reliable way to catch the right Company Portal instance is to let Teams start
+it: spawn Teams, then poll the process list and inject into every Company
+Portal process as it appears. That way the hooked instance is the one Teams is
+actually talking to, rather than one we started ourselves.
+
+Frida 17 no longer bundles the Java bridge in GumJS. The frida CLI loads
+frida_tools/bridges/java.js itself, but session.create_script() does not, so a
+script loaded from Python would see `typeof Java === 'undefined'` forever. Every
+source therefore goes through python_bridge.prepend_java_bridge() first.
 
 Usage:
-    pip install frida-tools
     python trace.py
-    python trace.py --attach      # app is already running, do not spawn it
+    python trace.py --script trace-teams-startup.js
+    python trace.py --no-spawn                 # do not launch Teams
+    python trace.py --target com.microsoft.teams   # hook Teams instead
+
+Run it in an environment where frida-tools is importable, or set
+FRIDA_JAVA_BRIDGE to a copy of java.js.
 
 Ctrl-C to stop.
 """
@@ -24,8 +33,15 @@ import time
 
 import frida
 
-PACKAGE = "com.microsoft.windowsintune.companyportal"
-SCRIPT_PATH = pathlib.Path(__file__).with_name("trace-origin.js")
+from python_bridge import prepend_java_bridge
+
+# Processes to inject into: the app that holds the MAM implementation.
+TARGET_PACKAGE = "com.microsoft.windowsintune.companyportal"
+# App to launch so the MAM flow runs and starts the target on demand.
+SPAWN_PACKAGE = "com.microsoft.teams"
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+DEFAULT_SCRIPT = SCRIPT_DIR / "hook-cp-conditional-launch.js"
 POLL_SECONDS = 1.0
 
 
@@ -42,9 +58,10 @@ def on_message(message, data):
 
 
 class Tracer:
-    def __init__(self, device, source):
+    def __init__(self, device, source, target):
         self.device = device
         self.source = source
+        self.target = target
         self.injected = set()
         self.sessions = []
         self.scripts = []
@@ -65,9 +82,11 @@ class Tracer:
             return False
 
     def is_target(self, name):
-        # Covers the main process, the ":name" form Android usually reports for
-        # remote processes, and the fully qualified omadm_client_process.
-        return name.startswith(PACKAGE)
+        # The app's own zygote has no ART and only forks isolated processes such
+        # as WebView renderers, so injecting into it is pointless.
+        if name.endswith("_zygote"):
+            return False
+        return name.startswith(self.target)
 
     def sweep(self):
         try:
@@ -97,13 +116,34 @@ class Tracer:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--attach", action="store_true",
-                        help="attach to an already running app instead of spawning")
+    parser.add_argument("--script", default=None,
+                        help="script to inject, default hook-cp-conditional-launch.js; "
+                             "resolved next to this file, or give a path")
+    parser.add_argument("--target", default=TARGET_PACKAGE,
+                        help="package whose processes get injected")
+    parser.add_argument("--spawn", default=SPAWN_PACKAGE,
+                        help="app to launch so the MAM flow runs")
+    parser.add_argument("--no-spawn", action="store_true",
+                        help="do not launch anything, just poll and inject")
+    parser.add_argument("--gating", action="store_true",
+                        help="gate spawns so target processes are injected before they "
+                             "resume; needed when the screen appears during startup")
     parser.add_argument("--trigger", action="store_true",
-                        help="query the origin provider directly instead of waiting for a caller")
+                        help="call rpc.exports.trigger() after injecting")
     args = parser.parse_args()
 
-    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    if args.script is None:
+        path = DEFAULT_SCRIPT
+    else:
+        path = pathlib.Path(args.script)
+        if not path.is_file():
+            path = SCRIPT_DIR / args.script
+
+    try:
+        source = prepend_java_bridge(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        print(f"[driver] {exc}", file=sys.stderr)
+        return 1
 
     try:
         device = frida.get_usb_device()
@@ -111,31 +151,61 @@ def main():
         print(f"[driver] no USB device: {exc}", file=sys.stderr)
         return 1
 
-    tracer = Tracer(device, source)
+    print(f"[driver] script={path.name} target={args.target}", flush=True)
+    tracer = Tracer(device, source, args.target)
 
-    if args.attach:
+    # Sweep first, so anything already running is hooked before Teams starts.
+    tracer.sweep()
+
+    if args.gating:
+        import threading
+
+        state = {"ready": False}
+
+        def handle(spawn):
+            name = spawn.identifier or ""
+            if not tracer.is_target(name):
+                # Gating is device wide. Everything else must be released
+                # immediately and quietly, or the whole phone stalls.
+                try:
+                    device.resume(spawn.pid)
+                except Exception:
+                    pass
+                return
+            print(f"[driver] gated {name} (pid {spawn.pid})", flush=True)
+            tracer.inject(spawn.pid, name)
+            try:
+                device.resume(spawn.pid)
+            except Exception as exc:
+                print(f"[driver] resume failed for {spawn.pid}: {exc}", flush=True)
+
+        def on_spawn_added(spawn):
+            # frida delivers this on its own thread; blocking here stalls every
+            # spawn on the device.
+            threading.Thread(target=handle, args=(spawn,), daemon=True).start()
+
         try:
-            pid = device.get_process(PACKAGE).pid
+            # frida 17 uses hyphenated signal names.
+            device.on("spawn-added", on_spawn_added)
+            device.enable_spawn_gating()
+            print("[driver] spawn gating enabled", flush=True)
         except Exception as exc:
-            print(f"[driver] {PACKAGE} is not running: {exc}", file=sys.stderr)
-            return 1
-        tracer.inject(pid, PACKAGE)
-    else:
-        print(f"[driver] spawning {PACKAGE}", flush=True)
-        pid = device.spawn([PACKAGE])
-        tracer.inject(pid, PACKAGE)
+            print(f"[driver] gating unavailable: {exc}", flush=True)
+
+    if not args.no_spawn:
+        print(f"[driver] spawning {args.spawn}", flush=True)
         try:
+            pid = device.spawn([args.spawn])
             device.resume(pid)
         except Exception as exc:
-            print(f"[driver] resume failed: {exc}", flush=True)
+            print(f"[driver] spawn failed: {exc}", flush=True)
 
     if args.trigger:
-        # Give the poller one sweep so the omadm process is covered too.
         tracer.sweep()
         time.sleep(1.0)
         tracer.trigger()
 
-    print("[driver] running; use the app or wait for the scheduled check", flush=True)
+    print("[driver] running; walk Teams through to the Get access screen", flush=True)
 
     def stop(_sig, _frame):
         print("\n[driver] stopping", flush=True)
