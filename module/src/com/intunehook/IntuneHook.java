@@ -61,6 +61,9 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static final String CLS_LOCAL_SETTINGS =
             "com.microsoft.intune.mam.client.app.InternalUserLocalSettings";
 
+    /** Where the discovered coordinator class name is remembered. */
+    private static final String COORDINATOR_CACHE = "intunehook-coordinator.txt";
+
     private static final List<ClassLoader> LOADERS = new ArrayList<ClassLoader>();
     private static volatile ClassLoader appLoader;
     private static volatile boolean loaderWatchInstalled;
@@ -74,6 +77,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
     /** Hard cap: reflection on every loaded class was the main source of allocation churn. */
     private static volatile int inspected;
     private static final int INSPECT_CAP = 400;
+    /** False once the coordinator came from the name cache: no scanning needed then. */
+    private static volatile boolean scanAllowed = true;
     private static volatile long lastDiagWrite;
     /** The aggregated check re-caches false, so cap how often the flag is reset. */
     private static volatile int resets;
@@ -92,6 +97,11 @@ public class IntuneHook implements IXposedHookLoadPackage {
 
         appLoader = lpparam.classLoader;
         log("loaded in " + pkg + " / " + lpparam.processName);
+
+        if (hookCoordinatorFromCache()) {
+            scanAllowed = false;
+            log("coordinator taken from cache");
+        }
 
         watchClassLoader();
 
@@ -127,6 +137,9 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
         if (!hookedAssess) {
             hookedAssess = hookReturnTrue(CLS_MDM_ENDPOINT, "assessComplianceState", String.class);
+        }
+        if (!hookedCoordinator) {
+            hookCoordinatorFromCache();
         }
         if (!coordinatorWatcher) {
             // The watcher is not the hook: only hookCoordinatorInstance() sets
@@ -307,11 +320,15 @@ public class IntuneHook implements IXposedHookLoadPackage {
         try {
             XposedHelpers.findAndHookMethod(cls, "onPostResume", boolean.class, new XC_MethodHook() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    clearCachedNonCompliant(param.thisObject);
+                protected void afterHookedMethod(MethodHookParam param) {
+                    // The aggregated check re-caches "non compliant" every time it runs, so
+                    // resetting the cached flag only ever buys "check in progress" and then
+                    // falls back to blocked. The boundary itself has to answer.
+                    param.setResult(completedFuture(Boolean.TRUE));
                 }
             });
             hookedCoordinator = true;
+            writeCoordinatorCache(cls.getName());
             log("hooked " + cls.getName() + ".onPostResume (cached non-compliant flag reset)");
         } catch (Throwable t) {
             log("cannot hook " + cls.getName() + ".onPostResume: " + t);
@@ -388,8 +405,15 @@ public class IntuneHook implements IXposedHookLoadPackage {
                                         LOADERS.add(loader);
                                     }
                                 }
+                                appLoader = loader;
+                                if (!hookedCoordinator && readCoordinatorCache() != null) {
+                                    // The loader is known now, so the cached name can be
+                                    // resolved directly instead of scanning loaded classes.
+                                    if (hookCoordinatorFromCache()) {
+                                        scanAllowed = false;
+                                    }
+                                }
                                 if (!allHooked()) {
-                                    appLoader = loader;
                                     scheduleInstall();
                                 }
                                 return;
@@ -398,7 +422,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
                             // by shape: a class declaring onPostResume(boolean). It has to be
                             // hooked as it loads, because by the time PolicyChecker runs its
                             // first check the cached answer has already been handed out.
-                            if (!hookedCoordinator && inspected < INSPECT_CAP) {
+                            if (scanAllowed && !hookedCoordinator && inspected < INSPECT_CAP) {
                                 inspected++;
                                 maybeHookCoordinator((Class<?>) result);
                             }                        }
@@ -607,7 +631,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static java.io.File diagFile() {
+    /** The host app's external files dir: writable by the hook, readable over adb. */
+    private static java.io.File hostFilesDir() {
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
             // Prefer the host app's own context: its external files dir is writable and
@@ -638,9 +663,107 @@ public class IntuneHook implements IXposedHookLoadPackage {
                 return null;
             }
             dir.mkdirs();
-            return new java.io.File(dir, "diag.log");
+            return dir;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static java.io.File diagFile() {
+        java.io.File dir = hostFilesDir();
+        return dir == null ? null : new java.io.File(dir, "diag.log");
+    }
+
+    // ---------------------------------------------------------------- name cache
+
+    /**
+     * The coordinator class name is obfuscated, so it is discovered by shape once and then
+     * remembered. Scanning every loaded class on every start is what pushed the host app
+     * into OOM, and it is unnecessary after the first successful discovery.
+     */
+    private static volatile String cachedName;
+    private static volatile boolean cacheLoaded;
+
+    private static String readCoordinatorCache() {
+        if (cacheLoaded) {
+            return cachedName;
+        }
+        cacheLoaded = true;
+        java.io.BufferedReader reader = null;
+        try {
+            java.io.File dir = hostFilesDir();
+            if (dir == null) {
+                return null;
+            }
+            java.io.File file = new java.io.File(dir, COORDINATOR_CACHE);
+            if (!file.exists()) {
+                return null;
+            }
+            reader = new java.io.BufferedReader(new java.io.FileReader(file));
+            String line = reader.readLine();
+            if (line != null && line.trim().length() > 0) {
+                cachedName = line.trim();
+            }
+        } catch (Throwable t) {
+            cachedName = null;
+        } finally {
+            if (reader != null) {
+                try {
+                    reader.close();
+                } catch (Throwable ignored) {
+                    // nothing useful to do
+                }
+            }
+        }
+        return cachedName;
+    }
+
+    private static void writeCoordinatorCache(String name) {
+        if (name == null || name.length() == 0 || name.equals(cachedName)) {
+            return;
+        }
+        cachedName = name;
+        cacheLoaded = true;
+        java.io.FileWriter writer = null;
+        try {
+            java.io.File dir = hostFilesDir();
+            if (dir == null) {
+                return;
+            }
+            writer = new java.io.FileWriter(new java.io.File(dir, COORDINATOR_CACHE), false);
+            writer.write(name);
+            writer.write('\n');
+        } catch (Throwable ignored) {
+            // an unwritable cache only costs one more scan next time
+        } finally {
+            if (writer != null) {
+                try {
+                    writer.close();
+                } catch (Throwable ignored) {
+                    // nothing useful to do
+                }
+            }
+        }
+    }
+
+    /** Fast path: hook the coordinator under the name discovered on a previous run. */
+    private static boolean hookCoordinatorFromCache() {
+        if (hookedCoordinator) {
+            return true;
+        }
+        String name = readCoordinatorCache();
+        if (name == null || name.length() == 0) {
+            return false;
+        }
+        Class<?> cls = findClass(name);
+        if (cls == null || declaredOnPostResume(cls) == null) {
+            // Not loaded yet, or renamed by an update; the shape scan handles both.
+            return false;
+        }
+        hookCoordinatorInstance(cls);
+        if (hookedCoordinator) {
+            log("coordinator hooked from cache: " + name);
+        }
+        return hookedCoordinator;
     }
 }
