@@ -15,13 +15,25 @@ Teams 不打包 MAM 实现，运行时从公司门户的 `base.apk` 加载这些
 
 | 包 | 类 / 方法 | 改为 | 作用 |
 |---|---|---|---|
-| companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune 侧的判定结论 |
-| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | 判定的一项输入（Xposed 类查找） |
-| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | 判定的另一项输入（origin 状态） |
-| teams | `o.ConstantsScionAnalyticsMessageType#onPostResume(boolean)` | 返回已完成的 `Future(true)` | 让队列里不再出现 `DEVICE_NON_COMPLIANCE` |
-| teams | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | 去掉「获取访问权限」页（与判定无关的本地设置） |
+| companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune 侧的判定结论（`final`，内部组合下面两个） |
+| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | 判定输入之一（Xposed 类查找） |
+| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | 判定输入之二（origin 状态） |
+| 任意含 MAM 的进程 | RASP 协调器的 `onPostResume(boolean)`（**按方法形状定位，不写死类名**） | 返回已完成的 `Future(true)` | 队列里不再出现 `DEVICE_NON_COMPLIANCE` |
+| 任意含 MAM 的进程 | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | 去掉「获取访问权限」页（与判定无关的本地设置） |
 
-三个 `companyportal` 钩子对应 RASP 判定本身；两个 `teams` 钩子对应"要不要过闸门"。
+### 协调查器为什么按形状找
+
+`onPostResume(boolean)` 所在的类名被 R8 改成了 `o.ConstantsScionAnalyticsMessageType` 这类名字，逐版本变化。模块不写这个字面量，而是：
+
+1. 从 `PolicyChecker` 的字段里挑出「类型声明了 `onPostResume(boolean)`」的那个字段；
+2. 在 `PolicyChecker.getInterfaceDescriptor(...)` 里取出该字段的实例，拿实例的真实类名；
+3. 在实例类上钩 `onPostResume(boolean)`。
+
+同时 `ClassLoader.loadClass` 回调里也按「声明了 `onPostResume(boolean)` 且返回 `Future`」扫描（会沿父类与接口查找），命中就立刻挂钩——因为等 `PolicyChecker` 第一次算完，缓存里已经有结论了。
+
+### 一个必须注意的语义坑
+
+「装上观察器」不等于「钩上了」。早期版本把二者混为一谈，日志打印 `watching getInterfaceDescriptor` 就置了成功标志，结果对外报 `all hooks installed` 而协调器从未被拦截，页面照拦。现在只有真正 `findAndHookMethod` 成功才置位。
 
 ## 类加载器问题
 
@@ -67,25 +79,29 @@ adb install -r module/build/IntuneHook.apk
 
 ## 验证
 
+设备上的框架不会把模块日志转发到 logcat，它自己的日志只能在管理器界面里看。所以模块同时把诊断写到宿主应用的外部目录，adb 可直接读：
+
 ```bash
-adb logcat | grep IntuneHook
+adb shell cat /sdcard/Android/data/com.microsoft.teams/files/diag.log
 ```
 
-注意：框架把 `XposedBridge.log` 的输出转到了自己的 tag 下（实测是 `VectorLegacyBridge`），
-所以按 `-s IntuneHook` 过滤可能什么都看不到；要么不过滤直接 grep 内容，要么看框架管理器里的「日志」页。
-
-实测通过时的日志（管理器日志页）：
+正常加载时的内容：
 
 ```
-I VectorLegacyBridge  IntuneHook: loaded in com.microsoft.windowsintune.companyportal / com.microsoft.windowsintune.companyportal
-I VectorLegacyBridge  IntuneHook: hooked com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint.isDeviceCompliant -> true
-I VectorLegacyBridge  IntuneHook: hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.isXposeDetected -> false
-I VectorLegacyBridge  IntuneHook: hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.assessComplianceState -> true
-I VectorLegacyBridge  IntuneHook: all hooks installed for com.microsoft.windowsintune.companyportal
+loaded in com.microsoft.teams / com.microsoft.teams
+loaded in com.microsoft.windowsintune.companyportal / com.microsoft.teams
+hooked com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint.isDeviceCompliant -> true
+hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.isXposeDetected -> false
+hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.assessComplianceState -> true
+hooked getManagedDialogDismissed -> true
+coordinator instance: o.ConstantsScionAnalyticsMessageType
+hooked o.ConstantsScionAnalyticsMessageType.onPostResume -> completedFuture(true)
+all hooks installed (com.microsoft.teams) in com.microsoft.teams
 ```
 
-结果：force-stop 两个应用后重开 Teams，直接进入
-`com.microsoft.teams/.mobile.views.activities.MainActivity`，两页都不出现，已登录账号可直接用。
+最后那两行 `coordinator instance` / `hooked ... onPostResume` 是判断成败的关键：如果只有 `watching getInterfaceDescriptor` 而没有这两行，说明协调器没被真正拦截。
+
+结果：合规拦截页不再出现，流程推进到 MAM 的生物识别步骤（`CompanyPortal/...BiometricActivity`，指纹验证），这是正常的 MAM 行为，不属于本模块的绕过范围。
 
 ## 已知限制
 
