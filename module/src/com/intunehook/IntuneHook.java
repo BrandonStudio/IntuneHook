@@ -688,13 +688,14 @@ public class IntuneHook implements IXposedHookLoadPackage {
         if (cacheLoaded) {
             return cachedName;
         }
-        cacheLoaded = true;
         java.io.BufferedReader reader = null;
         try {
             java.io.File dir = hostFilesDir();
             if (dir == null) {
+                // The host context does not exist yet; keep retrying on later loads.
                 return null;
             }
+            cacheLoaded = true;
             java.io.File file = new java.io.File(dir, COORDINATOR_CACHE);
             if (!file.exists()) {
                 return null;
