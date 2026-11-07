@@ -255,6 +255,38 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
     }
 
+
+    /**
+     * The coordinator answers from a cached flag before doing any work: while it is false it
+     * returns "not compliant" immediately and never asks Company Portal, so a hook on
+     * isDeviceCompliant would never fire. Forcing the flag on lets the real check run, and
+     * the verdict then comes from the hooked Company Portal method rather than from here.
+     */
+    private static java.lang.reflect.Field cachedFlag;
+
+    private static void clearCachedNonCompliant(Object coordinator) {
+        try {
+            if (cachedFlag == null) {
+                for (java.lang.reflect.Field f : coordinator.getClass().getDeclaredFields()) {
+                    if (f.getType() == boolean.class) {
+                        f.setAccessible(true);
+                        cachedFlag = f;
+                        break;
+                    }
+                }
+            }
+            if (cachedFlag == null) {
+                return;
+            }
+            if (Boolean.FALSE.equals(cachedFlag.get(coordinator))) {
+                cachedFlag.setBoolean(coordinator, true);
+                log("cleared cached non-compliant flag (" + cachedFlag.getName() + ")");
+            }
+        } catch (Throwable t) {
+            log("cannot clear cached flag: " + t);
+        }
+    }
+
     private static synchronized void hookCoordinatorInstance(Class<?> cls) {
         if (hookedCoordinator) {
             return;
@@ -262,12 +294,12 @@ public class IntuneHook implements IXposedHookLoadPackage {
         try {
             XposedHelpers.findAndHookMethod(cls, "onPostResume", boolean.class, new XC_MethodHook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    param.setResult(completedFuture(Boolean.TRUE));
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    clearCachedNonCompliant(param.thisObject);
                 }
             });
             hookedCoordinator = true;
-            log("hooked " + cls.getName() + ".onPostResume -> completedFuture(true)");
+            log("hooked " + cls.getName() + ".onPostResume (cached non-compliant flag reset)");
         } catch (Throwable t) {
             log("cannot hook " + cls.getName() + ".onPostResume: " + t);
         }

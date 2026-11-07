@@ -18,7 +18,7 @@ Teams 不打包 MAM 实现，运行时从公司门户的 `base.apk` 加载这些
 | companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune 侧的判定结论（`final`，内部组合下面两个） |
 | companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | 判定输入之一（Xposed 类查找） |
 | companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | 判定输入之二（origin 状态） |
-| 任意含 MAM 的进程 | RASP 协调器的 `onPostResume(boolean)`（**按方法形状定位，不写死类名**） | 返回已完成的 `Future(true)` | 队列里不再出现 `DEVICE_NON_COMPLIANCE` |
+| 任意含 MAM 的进程 | RASP 协调器的 `onPostResume(boolean)`（**按方法形状定位，不写死类名**） | 进入前把缓存字段 `processPartial` 由 `false` 置为 `true` | 让协调器真的去跑检查，而不是直接用缓存回答"不合规" |
 | 任意含 MAM 的进程 | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | 去掉「获取访问权限」页（与判定无关的本地设置） |
 
 ### 协调查器为什么按形状找
@@ -95,11 +95,13 @@ hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.isXposeDetected -> fal
 hooked com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint.assessComplianceState -> true
 hooked getManagedDialogDismissed -> true
 coordinator instance: o.ConstantsScionAnalyticsMessageType
-hooked o.ConstantsScionAnalyticsMessageType.onPostResume -> completedFuture(true)
+hooked o.ConstantsScionAnalyticsMessageType.onPostResume (cached non-compliant flag reset)
 all hooks installed (com.microsoft.teams) in com.microsoft.teams
 ```
 
-最后那两行 `coordinator instance` / `hooked ... onPostResume` 是判断成败的关键：如果只有 `watching getInterfaceDescriptor` 而没有这两行，说明协调器没被真正拦截。
+最后几行是判断成败的关键：`coordinator instance` / `hooked ... onPostResume` 说明协调器被拦截，
+`cleared cached non-compliant flag (processPartial)` 说明缓存的那一步被放行，检查真的执行了。
+如果只有 `watching getInterfaceDescriptor` 而没有前面两行，说明协调器没被真正拦到。
 
 结果：合规拦截页不再出现，流程推进到 MAM 的生物识别步骤（`CompanyPortal/...BiometricActivity`，指纹验证），这是正常的 MAM 行为，不属于本模块的绕过范围。
 
