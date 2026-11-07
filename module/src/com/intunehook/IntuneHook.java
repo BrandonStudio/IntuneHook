@@ -70,6 +70,14 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static volatile boolean hookedAssess;
     private static volatile boolean hookedCoordinator;
     private static volatile boolean coordinatorWatcher;
+    private static volatile boolean installing;
+    /** Hard cap: reflection on every loaded class was the main source of allocation churn. */
+    private static volatile int inspected;
+    private static final int INSPECT_CAP = 400;
+    private static volatile long lastDiagWrite;
+    /** The aggregated check re-caches false, so cap how often the flag is reset. */
+    private static volatile int resets;
+    private static final int MAX_RESETS = 40;
     private static volatile boolean hookedDialog;
 
     @Override
@@ -92,13 +100,13 @@ public class IntuneHook implements IXposedHookLoadPackage {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                for (int i = 0; i < 240; i++) {
+                for (int i = 0; i < 60; i++) {
                     if (installAll()) {
                         log("all hooks installed (" + pkg + ") in " + processName());
                         return;
                     }
                     try {
-                        Thread.sleep(500L);
+                        Thread.sleep(1000L);
                     } catch (InterruptedException e) {
                         return;
                     }
@@ -279,8 +287,13 @@ public class IntuneHook implements IXposedHookLoadPackage {
                 return;
             }
             if (Boolean.FALSE.equals(cachedFlag.get(coordinator))) {
+                if (resets >= MAX_RESETS) {
+                    return;
+                }
+                resets++;
                 cachedFlag.setBoolean(coordinator, true);
-                log("cleared cached non-compliant flag (" + cachedFlag.getName() + ")");
+                log("cleared cached non-compliant flag (" + cachedFlag.getName() +
+                        ", reset " + resets + "/" + MAX_RESETS + ")");
             }
         } catch (Throwable t) {
             log("cannot clear cached flag: " + t);
@@ -385,7 +398,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
                             // by shape: a class declaring onPostResume(boolean). It has to be
                             // hooked as it loads, because by the time PolicyChecker runs its
                             // first check the cached answer has already been handed out.
-                            if (!hookedCoordinator) {
+                            if (!hookedCoordinator && inspected < INSPECT_CAP) {
+                                inspected++;
                                 maybeHookCoordinator((Class<?>) result);
                             }                        }
                     });
@@ -395,10 +409,18 @@ public class IntuneHook implements IXposedHookLoadPackage {
     }
 
     private static void scheduleInstall() {
+        if (installing) {
+            return;
+        }
+        installing = true;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                installAll();
+                try {
+                    installAll();
+                } finally {
+                    installing = false;
+                }
             }
         }, "intunehook-early");
         t.setDaemon(true);
@@ -413,6 +435,12 @@ public class IntuneHook implements IXposedHookLoadPackage {
      */
     private static void maybeHookCoordinator(Class<?> cls) {
         if (cls == null || hookedCoordinator) {
+            return;
+        }
+        String name = cls.getName();
+        if (name.startsWith("java.") || name.startsWith("android.")
+                || name.startsWith("androidx.") || name.startsWith("kotlin")
+                || name.startsWith("com.google.") || name.startsWith("org.jetbrains")) {
             return;
         }
         ClassLoader loader = cls.getClassLoader();
@@ -551,6 +579,15 @@ public class IntuneHook implements IXposedHookLoadPackage {
         synchronized (DIAG) {
             DIAG.append(message).append('\n');
             try {
+                boolean important = message.startsWith("hooked")
+                        || message.startsWith("all hooks")
+                        || message.startsWith("coordinator")
+                        || message.startsWith("cleared");
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (!important && now - lastDiagWrite < 750L) {
+                    return;
+                }
+                lastDiagWrite = now;
                 java.io.File file = diagFile();
                 if (file == null) {
                     return;

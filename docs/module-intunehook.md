@@ -18,7 +18,7 @@ Teams 不打包 MAM 实现，运行时从公司门户的 `base.apk` 加载这些
 | companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune 侧的判定结论（`final`，内部组合下面两个） |
 | companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | 判定输入之一（Xposed 类查找） |
 | companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | 判定输入之二（origin 状态） |
-| 任意含 MAM 的进程 | RASP 协调器的 `onPostResume(boolean)`（**按方法形状定位，不写死类名**） | 进入前把缓存字段 `processPartial` 由 `false` 置为 `true` | 让协调器真的去跑检查，而不是直接用缓存回答"不合规" |
+| 任意含 MAM 的进程 | RASP 协调器的 `onPostResume(boolean)`（**按方法形状定位，不写死类名**） | 进入前把缓存字段 `processPartial` 由 `false` 复位为 `true`（每进程上限 40 次） | 让协调器真的去跑检查，而不是直接用缓存回答"不合规" |
 | 任意含 MAM 的进程 | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | 去掉「获取访问权限」页（与判定无关的本地设置） |
 
 ### 协调查器为什么按形状找
@@ -110,3 +110,17 @@ all hooks installed (com.microsoft.teams) in com.microsoft.teams
 - 混淆类名 `o.ConstantsScionAnalyticsMessageType` 随版本变化，变了会打印 `gave up waiting for targets`；`isDeviceCompliant` / `isXposeDetected` / `assessComplianceState` / `getManagedDialogDismissed` 的方法名未混淆，但类名仍可能变。
 - 这是把结论写死，检查任务不会真的执行；服务端持有的设备状态不受影响。
 - 只在 Teams `1416/1.0.0.2026173602` + 公司门户 `5.0.7068.0` 上验证。
+
+## 关于 processPartial
+
+字段声明 `private volatile processPartial:Z`，构造函数里初始化为 **true**，含义是"上一次检查的结论是否合规"，另有 `calculateTag` 记时间戳。
+
+所以冷启动时它本来是 true，第一次会真去检查。实测读到 false，是因为**第一次检查在模块钩子就绪之前就跑完**，把"不合规"缓存了进去，之后一直被短路。复位是为了把这一步重新放行；协调器聚合的不止 `isDeviceCompliant` 一项，检查完成可能再次写回 false，所以复位设了每进程 40 次的上限，避免反复触发检查。
+
+## 关于内存
+
+早期实现有三个分配热点，实测引发过 `OutOfMemoryError`（栈落在 `GenericSignatureParser.scanIdentifier` 与 `StringBuilder`）：
+
+1. `ClassLoader.loadClass` 回调里对**每个**加载的类做反射，现改为跳过 `java./android./androidx./kotlin/com.google.` 前缀，并且整进程最多检查 400 个类；
+2. 每次命中都新起线程，现改为同一时刻只允许一个安装线程；
+3. 每写一行日志就整文件重写，现改为非关键日志 750ms 节流一次。
