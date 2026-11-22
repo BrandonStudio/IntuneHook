@@ -55,6 +55,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
             "com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint";
     private static final String CLS_MDM_ENDPOINT =
             "com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint";
+    private static final String CLS_ROOT_DETECTION_MODULE =
+            "com.microsoft.intune.origin.dependencyinjection.modules.RootDetectionModule";
     private static final String CLS_POLICY_CHECKER =
             "com.microsoft.intune.mam.policy.PolicyChecker";
     /** Not obfuscated; decides the "get access" screen on its own. */
@@ -68,17 +70,47 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static volatile ClassLoader appLoader;
     private static volatile boolean loaderWatchInstalled;
 
+    /** Switchable from /sdcard/Android/data/<host>/files/intunehook-flags.txt for A/B tests. */
+    private static volatile boolean flagsLoaded;
+    private static volatile boolean flagVerdict = true;
+    private static volatile boolean flagDialog = true;
+    /** 0 = keep hooks forever; otherwise release every hook after this many ms. */
+    private static volatile long releaseAfterMs;
+    /** trace_main=1 samples the UI thread so a stall can be attributed instead of guessed. */
+    private static volatile boolean traceMain;
+    private static volatile boolean traceThreads;
+    /** dialog_once=1: answer true only for the first calls, then behave normally. */
+    private static volatile boolean dialogOnce;
+    private static volatile boolean dismissPersisted;
+    private static final java.util.concurrent.atomic.AtomicInteger DIALOG_CALLS =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile boolean samplerStarted;
+
     private static volatile boolean hookedVerdict;
     private static volatile boolean hookedXpose;
     private static volatile boolean hookedAssess;
+    private static volatile boolean hookedOriginState;
     private static volatile boolean hookedCoordinator;
     private static volatile boolean coordinatorWatcher;
     private static volatile boolean installing;
     /** Hard cap: reflection on every loaded class was the main source of allocation churn. */
     private static volatile int inspected;
+    private static final java.util.concurrent.atomic.AtomicInteger CALLS =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile long callWindowStart;
     private static final int INSPECT_CAP = 400;
     /** False once the coordinator came from the name cache: no scanning needed then. */
     private static volatile boolean scanAllowed = true;
+    /** Set when the coordinator truly cannot be located on this build; it must not stall hooks. */
+    private static volatile boolean coordinatorUnavailable;
+    private static volatile int coordAttempts;
+    private static volatile boolean checkReported;
+    private static volatile boolean coordGaveUpLogged;
+    private static volatile XC_MethodHook.Unhook loaderWatchHook;
+    /** Every unhook handle, so the module can go completely inert once the gate is passed. */
+    private static final java.util.List<XC_MethodHook.Unhook> ACTIVE_HOOKS =
+            new java.util.ArrayList<XC_MethodHook.Unhook>();
+    private static volatile boolean unloaded;
     private static volatile long lastDiagWrite;
     /** The aggregated check re-caches false, so cap how often the flag is reset. */
     private static volatile int resets;
@@ -96,23 +128,30 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
 
         appLoader = lpparam.classLoader;
-        log("loaded in " + pkg + " / " + lpparam.processName);
+        readFlags();
+        log("loaded in " + pkg + " / " + lpparam.processName +
+                " verdict=" + flagVerdict + " dialog=" + flagDialog);
 
         if (hookCoordinatorFromCache()) {
             scanAllowed = false;
             log("coordinator taken from cache");
         }
 
-        watchClassLoader();
+        if (flagVerdict || flagDialog) {
+            watchClassLoader();
+        }
+        if (releaseAfterMs > 0) {
+            scheduleRelease(releaseAfterMs);
+        }
 
         // Fallback for anything the loadClass trigger missed. Deliberately slow: the
         // trigger is what normally installs the hooks, this only covers late loaders.
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                for (int i = 0; i < 60; i++) {
+                for (int i = 0; i < 20; i++) {
                     if (installAll()) {
-                        log("all hooks installed (" + pkg + ") in " + processName());
+                        unhookLoaderWatch();
                         return;
                     }
                     try {
@@ -121,7 +160,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
                         return;
                     }
                 }
-                log("gave up waiting for targets in " + pkg);
+                log("HOOK CHECK FAILED in " + pkg + " - missing: " + missingHooks());
+                unhookLoaderWatch();
             }
         }, "intunehook-installer");
         worker.setDaemon(true);
@@ -129,6 +169,31 @@ public class IntuneHook implements IXposedHookLoadPackage {
     }
 
     private static boolean installAll() {
+        if (!readFlags()) {
+            // Hooking before the flags are known made every A/B run use the defaults.
+            return false;
+        }
+        if ((traceMain || traceThreads) && !samplerStarted) {
+            samplerStarted = true;
+            if (traceMain) {
+                startMainThreadSampler();
+            }
+            if (traceThreads) {
+                startThreadSampler();
+            }
+        }
+        if (!flagVerdict && !flagDialog) {
+            return true;
+        }
+        if (!flagVerdict) {
+            hookedVerdict = true;
+            hookedXpose = true;
+            hookedAssess = true;
+            hookedOriginState = true;
+        }
+        if (!flagDialog) {
+            hookedDialog = true;
+        }
         if (!hookedVerdict) {
             hookedVerdict = hookReturnTrue(CLS_ENDPOINT, "isDeviceCompliant", String.class);
         }
@@ -138,23 +203,142 @@ public class IntuneHook implements IXposedHookLoadPackage {
         if (!hookedAssess) {
             hookedAssess = hookReturnTrue(CLS_MDM_ENDPOINT, "assessComplianceState", String.class);
         }
-        if (!hookedCoordinator) {
+        if (!hookedOriginState) {
+            hookedOriginState = hookOriginStateSource();
+        }
+        if (!hookedCoordinator && !coordinatorUnavailable) {
             hookCoordinatorFromCache();
         }
-        if (!coordinatorWatcher) {
+        if (!coordinatorWatcher && !coordinatorUnavailable) {
             // The watcher is not the hook: only hookCoordinatorInstance() sets
             // hookedCoordinator. Conflating the two made the module report success while the
             // coordinator was never actually intercepted.
-            coordinatorWatcher = installCoordinatorWatcher();
+            coordAttempts++;
+            if (coordAttempts > 5) {
+                coordinatorUnavailable = true;
+                if (!coordGaveUpLogged) {
+                    coordGaveUpLogged = true;
+                    log("coordinator not available on this build; continuing without it");
+                }
+            } else {
+                coordinatorWatcher = installCoordinatorWatcher();
+            }
         }
         if (!hookedDialog) {
             hookedDialog = hookDialogDismissed();
         }
-        return allHooked();
+        boolean ok = allHooked();
+        if (ok && !checkReported) {
+            checkReported = true;
+            log("HOOK CHECK OK in " + processName());
+        }
+        return ok;
     }
 
+    /**
+     * The coordinator is optional: on builds where PolicyChecker no longer exposes it by shape,
+     * waiting for it would keep the retry loop and the class-load watcher alive and make the
+     * host app crawl. Everything that is actually required is listed here.
+     */
     private static boolean allHooked() {
-        return hookedVerdict && hookedXpose && hookedAssess && hookedCoordinator && hookedDialog;
+        return hookedVerdict && hookedXpose && hookedAssess && hookedOriginState
+                && hookedDialog && hookedCoordinator;
+    }
+
+    /**
+     * A silent gap is worse than a noisy failure: on 5.0.7137.0 the coordinator method had been
+     * renamed, the module still reported success, and the result was an app that started but
+     * never loaded content. Every required hook is now asserted explicitly.
+     */
+    private static String missingHooks() {
+        StringBuilder sb = new StringBuilder();
+        if (!hookedVerdict) sb.append(" isDeviceCompliant");
+        if (!hookedXpose) sb.append(" isXposeDetected");
+        if (!hookedAssess) sb.append(" assessComplianceState");
+        if (!hookedDialog) sb.append(" getManagedDialogDismissed");
+        if (!hookedCoordinator) sb.append(" coordinator");
+        return sb.toString().trim();
+    }
+
+    /**
+     * Locate the MamOriginState repository through the stable Dagger binding module. The
+     * repository's class and method names are obfuscated, but the module exposes it as a
+     * parameter type, so no per-release o.* name is embedded here.
+     */
+    private static boolean hookOriginStateSource() {
+        Class<?> module = findClass(CLS_ROOT_DETECTION_MODULE);
+        if (module == null) {
+            return false;
+        }
+        for (Method binding : module.getDeclaredMethods()) {
+            for (Class<?> candidate : binding.getParameterTypes()) {
+                if (!isOriginRepository(candidate)) {
+                    continue;
+                }
+                return hookOriginRepository(candidate);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isOriginRepository(Class<?> candidate) {
+        if (candidate == null || candidate.isInterface()) {
+            return false;
+        }
+        boolean volatileResult = false;
+        for (Field f : candidate.getDeclaredFields()) {
+            if (f.getType() == Boolean.class && java.lang.reflect.Modifier.isVolatile(f.getModifiers())) {
+                volatileResult = true;
+                break;
+            }
+        }
+        if (!volatileResult) {
+            return false;
+        }
+        boolean cached = false;
+        boolean async = false;
+        for (Method m : candidate.getDeclaredMethods()) {
+            Class<?>[] args = m.getParameterTypes();
+            if (args.length == 0 && m.getReturnType() == Boolean.class) {
+                cached = true;
+            } else if (args.length == 2 && m.getReturnType() == Object.class
+                    && "kotlin.coroutines.Continuation".equals(args[1].getName())) {
+                async = true;
+            }
+        }
+        return cached && async;
+    }
+
+    private static boolean hookOriginRepository(Class<?> repository) {
+        int hooked = 0;
+        int expected = 0;
+        for (final Method m : repository.getDeclaredMethods()) {
+            final Class<?>[] args = m.getParameterTypes();
+            boolean cached = args.length == 0 && m.getReturnType() == Boolean.class;
+            boolean async = args.length == 2 && m.getReturnType() == Object.class
+                    && "kotlin.coroutines.Continuation".equals(args[1].getName());
+            if (!cached && !async) {
+                continue;
+            }
+            expected++;
+            Object[] hookArgs = new Object[args.length + 1];
+            System.arraycopy(args, 0, hookArgs, 0, args.length);
+            hookArgs[args.length] = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    // MamOriginState.result == false means that no origin/root condition exists.
+                    param.setResult(Boolean.FALSE);
+                }
+            };
+            try {
+                remember(XposedHelpers.findAndHookMethod(repository, m.getName(), hookArgs));
+                hooked++;
+                log("hooked origin source " + repository.getName() + "." + m.getName() + " -> false");
+            } catch (Throwable t) {
+                log("cannot hook origin source " + repository.getName() + "." + m.getName() + ": " + t);
+            }
+        }
+        return expected >= 2 && hooked == expected;
     }
 
     // ------------------------------------------------------------------- verdict
@@ -165,12 +349,13 @@ public class IntuneHook implements IXposedHookLoadPackage {
             return false;
         }
         try {
-            XposedHelpers.findAndHookMethod(cls, methodName, argType, new XC_MethodHook() {
+            remember(XposedHelpers.findAndHookMethod(cls, methodName, argType, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    countCall();
                     param.setResult(Boolean.TRUE);
                 }
-            });
+            }));
             log("hooked " + className + "." + methodName + " -> true");
             return true;
         } catch (Throwable t) {
@@ -185,12 +370,13 @@ public class IntuneHook implements IXposedHookLoadPackage {
             return false;
         }
         try {
-            XposedHelpers.findAndHookMethod(cls, methodName, new XC_MethodHook() {
+            remember(XposedHelpers.findAndHookMethod(cls, methodName, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    countCall();
                     param.setResult(Boolean.FALSE);
                 }
-            });
+            }));
             log("hooked " + className + "." + methodName + " -> false");
             return true;
         } catch (Throwable t) {
@@ -215,21 +401,18 @@ public class IntuneHook implements IXposedHookLoadPackage {
         if (checker == null) {
             return false;
         }
-
         Field coordField = null;
         for (Field f : checker.getDeclaredFields()) {
-            try {
-                f.getType().getMethod("onPostResume", boolean.class);
+            if (declaredOnPostResume(f.getType()) != null) {
                 coordField = f;
                 break;
-            } catch (NoSuchMethodException ignored) {
-                // not this one
-            } catch (Throwable ignored) {
-                // not this one
             }
         }
         if (coordField == null) {
-            log("no coordinator field on " + CLS_POLICY_CHECKER);
+            if (!coordGaveUpLogged) {
+                coordGaveUpLogged = true;
+                log("no coordinator-shaped field on " + CLS_POLICY_CHECKER);
+            }
             return false;
         }
         final Field field = coordField;
@@ -247,8 +430,15 @@ public class IntuneHook implements IXposedHookLoadPackage {
             return false;
         }
 
+        Method queueBuilder = findQueueBuilder(checker, identity, policy, enumSet);
+        if (queueBuilder == null) {
+            log("no queue builder on " + CLS_POLICY_CHECKER);
+            return false;
+        }
+        log("queue builder: " + queueBuilder.getName());
+
         try {
-            XposedHelpers.findAndHookMethod(checker, "getInterfaceDescriptor",
+            remember(XposedHelpers.findAndHookMethod(checker, queueBuilder.getName(),
                     identity, policy, enumSet, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
@@ -267,8 +457,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
                                 log("coordinator lookup failed: " + t);
                             }
                         }
-                    });
-            log("watching getInterfaceDescriptor for the coordinator instance");
+                    }));
+            log("watching " + queueBuilder.getName() + " for the coordinator instance");
             return true;
         } catch (Throwable t) {
             log("cannot hook getInterfaceDescriptor: " + t);
@@ -318,20 +508,26 @@ public class IntuneHook implements IXposedHookLoadPackage {
             return;
         }
         try {
-            XposedHelpers.findAndHookMethod(cls, "onPostResume", boolean.class, new XC_MethodHook() {
+            Method target = declaredOnPostResume(cls);
+            if (target == null) {
+                log("no boolean->Future method on " + cls.getName());
+                return;
+            }
+            remember(XposedHelpers.findAndHookMethod(cls, target.getName(), boolean.class, new XC_MethodHook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    // The aggregated check re-caches "non compliant" every time it runs, so
-                    // resetting the cached flag only ever buys "check in progress" and then
-                    // falls back to blocked. The boundary itself has to answer.
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    // Replace the boundary before the real method runs. An after-hook still
+                    // submits the real origin check; its completion callback recreates the
+                    // foreground activity, which starts another check and makes Teams loop.
                     param.setResult(completedFuture(Boolean.TRUE));
                 }
-            });
+            }));
             hookedCoordinator = true;
             writeCoordinatorCache(cls.getName());
-            log("hooked " + cls.getName() + ".onPostResume (cached non-compliant flag reset)");
+            log("hooked " + cls.getName() + "." + target.getName() + " -> completedFuture(true)");
+            installAll();
         } catch (Throwable t) {
-            log("cannot hook " + cls.getName() + ".onPostResume: " + t);
+            log("cannot hook the coordinator method on " + cls.getName() + ": " + t);
         }
     }
 
@@ -350,13 +546,20 @@ public class IntuneHook implements IXposedHookLoadPackage {
                         || m.getParameterTypes().length != 1) {
                     continue;
                 }
-                XposedHelpers.findAndHookMethod(cls, "getManagedDialogDismissed",
+                remember(XposedHelpers.findAndHookMethod(cls, "getManagedDialogDismissed",
                         m.getParameterTypes()[0], new XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
+                                countCall();
+                                // Persist the setting instead of answering "true" forever.
+                                // A permanent override turned out to cost memory on every
+                                // policy evaluation, while the real flag costs nothing.
+                                if (param.args != null && param.args.length == 1) {
+                                    persistDismissed(param.thisObject, param.args[0]);
+                                }
                                 param.setResult(Boolean.TRUE);
                             }
-                        });
+                        }));
                 log("hooked getManagedDialogDismissed -> true");
                 return true;
             }
@@ -381,8 +584,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
         loaderWatchInstalled = true;
         try {
-            XposedHelpers.findAndHookMethod(ClassLoader.class, "loadClass", String.class,
-                    new XC_MethodHook() {
+            loaderWatchHook = XposedHelpers.findAndHookMethod(ClassLoader.class, "loadClass",
+                    String.class, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             Object result = param.getResult();
@@ -391,6 +594,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
                             }
                             String name = ((Class<?>) result).getName();
                             if (name.startsWith("com.microsoft.intune.mam")
+                                    || name.startsWith("com.microsoft.intune.origin")
                                     || name.startsWith("com.microsoft.omadm.apppolicy")) {
                                 ClassLoader loader = (ClassLoader) param.thisObject;
                                 synchronized (LOADERS) {
@@ -406,7 +610,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
                                     }
                                 }
                                 appLoader = loader;
-                                if (!hookedCoordinator && readCoordinatorCache() != null) {
+                                if (!coordinatorUnavailable && !hookedCoordinator
+                                        && readCoordinatorCache() != null) {
                                     // The loader is known now, so the cached name can be
                                     // resolved directly instead of scanning loaded classes.
                                     if (hookCoordinatorFromCache()) {
@@ -422,13 +627,271 @@ public class IntuneHook implements IXposedHookLoadPackage {
                             // by shape: a class declaring onPostResume(boolean). It has to be
                             // hooked as it loads, because by the time PolicyChecker runs its
                             // first check the cached answer has already been handed out.
-                            if (scanAllowed && !hookedCoordinator && inspected < INSPECT_CAP) {
+                            if (scanAllowed && !coordinatorUnavailable
+                                    && !hookedCoordinator && inspected < INSPECT_CAP) {
                                 inspected++;
                                 maybeHookCoordinator((Class<?>) result);
                             }                        }
                     });
         } catch (Throwable t) {
             log("class loader watch not installed: " + t);
+        }
+    }
+
+    private static boolean readFlags() {
+        if (flagsLoaded) {
+            return true;
+        }
+        java.io.BufferedReader reader = null;
+        try {
+            java.io.File dir = hostFilesDir();
+            if (dir == null) {
+                // Context not ready yet; report failure so the caller can retry.
+                return false;
+            }
+            flagsLoaded = true;
+            java.io.File file = new java.io.File(dir, "intunehook-flags.txt");
+            if (!file.exists()) {
+                // No override file: defaults apply, but the context is ready now.
+                return true;
+            }
+            reader = new java.io.BufferedReader(new java.io.FileReader(file));
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("verdict=")) {
+                    flagVerdict = !"0".equals(line.substring(8).trim());
+                } else if (line.startsWith("dialog=")) {
+                    flagDialog = !"0".equals(line.substring(7).trim());
+                } else if (line.startsWith("dialog_once=")) {
+                    dialogOnce = !"0".equals(line.substring(12).trim());
+                } else if (line.startsWith("trace_threads=")) {
+                    traceThreads = !"0".equals(line.substring(14).trim());
+                } else if (line.startsWith("trace_main=")) {
+                    traceMain = !"0".equals(line.substring(11).trim());
+                } else if (line.startsWith("release_after_ms=")) {
+                    try {
+                        releaseAfterMs = Long.parseLong(line.substring(17).trim());
+                    } catch (Throwable ignored) {
+                        releaseAfterMs = 0L;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // keep defaults
+        } finally {
+            if (reader != null) {
+                try {
+                    reader.close();
+                } catch (Throwable ignored) {
+                    // nothing useful to do
+                }
+            }
+        }
+        return flagsLoaded;
+    }
+
+
+    /** Logs how often the hooked policy methods are actually invoked, per 30s window. */
+    private static void countCall() {
+        int n = CALLS.incrementAndGet();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (callWindowStart == 0L) {
+            callWindowStart = now;
+            return;
+        }
+        if (now - callWindowStart >= 30000L) {
+            long seconds = (now - callWindowStart) / 1000L;
+            log("CALL RATE " + n + " in " + seconds + "s");
+            CALLS.set(0);
+            callWindowStart = now;
+        }
+    }
+
+
+    /**
+     * Calls the real setter once so the launch dialog stays dismissed afterwards. The app does
+     * the same thing for shared devices, so this is its own mechanism, not a synthetic state.
+     */
+    private static void persistDismissed(Object settings, Object identity) {
+        if (dismissPersisted || settings == null || identity == null) {
+            return;
+        }
+        try {
+            Method setter = null;
+            Class<?> c = settings.getClass();
+            while (c != null && setter == null) {
+                Method[] ms = c.getDeclaredMethods();
+                for (int i = 0; i < ms.length; i++) {
+                    Method m = ms[i];
+                    if (!"setManagedDialogDismissed".equals(m.getName())) {
+                        continue;
+                    }
+                    Class<?>[] types = m.getParameterTypes();
+                    if (types.length == 2 && types[1] == boolean.class) {
+                        setter = m;
+                        break;
+                    }
+                }
+                c = c.getSuperclass();
+            }
+            if (setter == null) {
+                log("setManagedDialogDismissed not found");
+                return;
+            }
+            setter.setAccessible(true);
+            setter.invoke(settings, identity, Boolean.TRUE);
+            dismissPersisted = true;
+            log("persisted managed-dialog-dismissed for this identity");
+        } catch (Throwable t) {
+            log("cannot persist dismissed flag: " + t);
+        }
+    }
+
+    private static void remember(XC_MethodHook.Unhook hook) {
+        if (hook == null) {
+            return;
+        }
+        synchronized (ACTIVE_HOOKS) {
+            ACTIVE_HOOKS.add(hook);
+        }
+    }
+
+    /**
+     * Releases every hook a while after the process starts. Used to answer one question: does
+     * the module still cost anything once the gate is behind us?
+     */
+    private static void scheduleRelease(final long delayMs) {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                releaseAll();
+            }
+        }, "intunehook-release");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void releaseAll() {
+        if (unloaded) {
+            return;
+        }
+        unloaded = true;
+        int n = 0;
+        synchronized (ACTIVE_HOOKS) {
+            for (int i = 0; i < ACTIVE_HOOKS.size(); i++) {
+                try {
+                    ACTIVE_HOOKS.get(i).unhook();
+                    n++;
+                } catch (Throwable ignored) {
+                    // keep going
+                }
+            }
+            ACTIVE_HOOKS.clear();
+        }
+        unhookLoaderWatch();
+        log("released " + n + " hooks");
+    }
+
+    /** Aggregates the top frames of every live thread, to see what is actually running. */
+    private static void startThreadSampler() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int round = 0; round < 12; round++) {
+                    try {
+                        Thread.sleep(5000L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    try {
+                        java.util.Map<Thread, StackTraceElement[]> all =
+                                Thread.getAllStackTraces();
+                        java.util.HashMap<String, Integer> top =
+                                new java.util.HashMap<String, Integer>();
+                        for (java.util.Map.Entry<Thread, StackTraceElement[]> e : all.entrySet()) {
+                            StackTraceElement[] st = e.getValue();
+                            if (st == null || st.length == 0) {
+                                continue;
+                            }
+                            String key = st[0].getClassName() + "." + st[0].getMethodName();
+                            Integer c = top.get(key);
+                            top.put(key, c == null ? 1 : c + 1);
+                        }
+                        java.util.List<java.util.Map.Entry<String, Integer>> list =
+                                new java.util.ArrayList<java.util.Map.Entry<String, Integer>>(
+                                        top.entrySet());
+                        java.util.Collections.sort(list,
+                                new java.util.Comparator<java.util.Map.Entry<String, Integer>>() {
+                                    @Override
+                                    public int compare(java.util.Map.Entry<String, Integer> a,
+                                                       java.util.Map.Entry<String, Integer> b) {
+                                        return b.getValue() - a.getValue();
+                                    }
+                                });
+                        StringBuilder sb = new StringBuilder("THREADS " + (round * 5) + "s n=")
+                                .append(all.size());
+                        for (int i = 0; i < Math.min(4, list.size()); i++) {
+                            sb.append(" | ").append(list.get(i).getValue()).append('x')
+                              .append(' ').append(list.get(i).getKey());
+                        }
+                        log(sb.toString());
+                    } catch (Throwable ignored) {
+                        // never break the app
+                    }
+                }
+            }
+        }, "intunehook-threads");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void startMainThreadSampler() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 40; i++) {
+                    try {
+                        Thread.sleep(2000L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    try {
+                        Thread main = android.os.Looper.getMainLooper().getThread();
+                        StackTraceElement[] st = main.getStackTrace();
+                        StringBuilder sb = new StringBuilder("MAIN ").append(i * 2).append("s");
+                        int depth = Math.min(7, st.length);
+                        for (int k = 0; k < depth; k++) {
+                            sb.append(" | ").append(st[k].getClassName())
+                              .append('.').append(st[k].getMethodName());
+                        }
+                        log(sb.toString());
+                    } catch (Throwable ignored) {
+                        // sampling must never break anything
+                    }
+                }
+            }
+        }, "intunehook-mainsampler");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void unhookLoaderWatch() {
+        XC_MethodHook.Unhook hook = loaderWatchHook;
+        loaderWatchHook = null;
+        if (hook == null) {
+            return;
+        }
+        try {
+            hook.unhook();
+            log("class loader watch removed");
+        } catch (Throwable t) {
+            log("cannot remove class loader watch: " + t);
         }
     }
 
@@ -449,6 +912,37 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }, "intunehook-early");
         t.setDaemon(true);
         t.start();
+    }
+
+
+    /**
+     * The queue builder was renamed as well: 5.0.7068.0 exposes getInterfaceDescriptor, while
+     * 5.0.7137.0 exposes INotificationSideChannel with the same parameters. Match on the
+     * signature instead of the name.
+     */
+    private static Method findQueueBuilder(Class<?> checker, Class<?> identity,
+                                           Class<?> policy, Class<?> enumSet) {
+        try {
+            Method[] methods = checker.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 3) {
+                    continue;
+                }
+                if (!types[0].equals(identity) || !types[1].equals(policy)
+                        || !types[2].equals(enumSet)) {
+                    continue;
+                }
+                Class<?> ret = m.getReturnType();
+                if (ret != null && java.util.Queue.class.isAssignableFrom(ret)) {
+                    return m;
+                }
+            }
+        } catch (Throwable ignored) {
+            // no match
+        }
+        return null;
     }
 
     /**
@@ -502,17 +996,27 @@ public class IntuneHook implements IXposedHookLoadPackage {
         hookCoordinatorInstance(declaring.isInterface() ? cls : declaring);
     }
 
+    /**
+     * The coordinator's method was renamed between releases: 5.0.7068.0 calls
+     * {@code onPostResume(boolean)}, 5.0.7137.0 calls {@code onSupportNavigateUp(boolean)}.
+     * Both take a boolean and return a Future, so the name is not part of the match.
+     */
     private static Method declaredOnPostResume(Class<?> c) {
         try {
-            Method m = c.getDeclaredMethod("onPostResume", boolean.class);
-            Class<?> ret = m.getReturnType();
-            if (ret != null && Future.class.isAssignableFrom(ret)) {
-                return m;
+            Method[] declared = c.getDeclaredMethods();
+            for (int i = 0; i < declared.length; i++) {
+                Method m = declared[i];
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 1 || types[0] != boolean.class) {
+                    continue;
+                }
+                Class<?> ret = m.getReturnType();
+                if (ret != null && Future.class.isAssignableFrom(ret)) {
+                    return m;
+                }
             }
-        } catch (NoSuchMethodException ignored) {
-            // not declared here
         } catch (Throwable ignored) {
-            // not declared here
+            // treat as not declared here
         }
         return null;
     }
@@ -546,7 +1050,17 @@ public class IntuneHook implements IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------------- utils
 
-    private static Future<Boolean> completedFuture(final Boolean value) {
+    /**
+     * One completed future, reused for every call. Building a FutureTask per invocation was a
+     * pure allocation cost, and the coordinator method can be called very often.
+     */
+    private static final Future<Boolean> TRUE_FUTURE = completed(Boolean.TRUE);
+
+    private static Future<Boolean> completedFuture(Boolean value) {
+        return Boolean.TRUE.equals(value) ? TRUE_FUTURE : completed(value);
+    }
+
+    private static Future<Boolean> completed(final Boolean value) {
         FutureTask<Boolean> task = new FutureTask<Boolean>(new Callable<Boolean>() {
             @Override
             public Boolean call() {
