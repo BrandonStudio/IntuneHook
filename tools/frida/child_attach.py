@@ -83,10 +83,14 @@ def main():
 
     try:
         device.on("child-added", on_child_added)
-        device.enable_child_gating()
+        # Child gating lives on the Session that holds the zygote; Device only offers spawn
+        # gating. Calling it on the device raises AttributeError, which used to be swallowed
+        # here and left this script idling without ever catching a single fork.
+        zygote_session.enable_child_gating()
         print("[ca] child gating enabled (only this zygote's children)", flush=True)
     except Exception as exc:
         print(f"[ca] child gating unavailable: {exc}", flush=True)
+        return 1
 
     print("[ca] now open Teams; Company Portal will fork its worker process", flush=True)
     try:
@@ -96,7 +100,7 @@ def main():
         pass
     finally:
         try:
-            device.disable_child_gating()
+            zygote_session.disable_child_gating()
         except Exception:
             pass
         try:

@@ -41,7 +41,7 @@ TARGET_PACKAGE = "com.microsoft.windowsintune.companyportal"
 SPAWN_PACKAGE = "com.microsoft.teams"
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
-DEFAULT_SCRIPT = SCRIPT_DIR / "hook-cp-conditional-launch.js"
+DEFAULT_SCRIPT = SCRIPT_DIR / "hook-cp-gate.js"
 POLL_SECONDS = 1.0
 
 
@@ -117,7 +117,7 @@ class Tracer:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--script", default=None,
-                        help="script to inject, default hook-cp-conditional-launch.js; "
+                        help="script to inject, default hook-cp-gate.js; "
                              "resolved next to this file, or give a path")
     parser.add_argument("--target", default=TARGET_PACKAGE,
                         help="package whose processes get injected")
@@ -140,10 +140,16 @@ def main():
             path = SCRIPT_DIR / args.script
 
     try:
-        source = prepend_java_bridge(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         print(f"[driver] {exc}", file=sys.stderr)
         return 1
+
+    if args.trigger and "rpc.exports" not in raw:
+        print(f"[driver] {path.name} exports no trigger(); --trigger will do nothing",
+              file=sys.stderr)
+
+    source = prepend_java_bridge(raw)
 
     try:
         device = frida.get_usb_device()

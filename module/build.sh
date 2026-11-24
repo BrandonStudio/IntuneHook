@@ -96,17 +96,23 @@ echo "== zipalign"
 "$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 
 echo "== sign"
-KEYSTORE="$HERE/intunehook.jks"
+# The keystore lives next to this script but must never be committed (.gitignore has *.jks),
+# and the password comes from the environment: a hard-coded one ends up in every clone.
+KEYSTORE="${INTUNEHOOK_KEYSTORE:-$HERE/intunehook.jks}"
+KS_PASS="${INTUNEHOOK_KS_PASS:-intunehook}"
+if [ -z "${INTUNEHOOK_KS_PASS:-}" ]; then
+  echo "   note: INTUNEHOOK_KS_PASS unset; using the local development default"
+fi
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -keystore "$KEYSTORE" -alias intunehook \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass intunehook -keypass intunehook \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" \
     -dname "CN=IntuneHook, O=local" >/dev/null 2>&1
   echo "   created $KEYSTORE"
 fi
 "$JAVA_BIG" -jar "$BT/lib/apksigner.jar" sign \
   --ks "$KEYSTORE" --ks-key-alias intunehook \
-  --ks-pass pass:intunehook --key-pass pass:intunehook \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$OUT/IntuneHook.apk" "$OUT/aligned.apk"
 
 echo "== done: $OUT/IntuneHook.apk"

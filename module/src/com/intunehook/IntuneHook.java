@@ -106,6 +106,9 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static volatile int coordAttempts;
     private static volatile boolean checkReported;
     private static volatile boolean coordGaveUpLogged;
+    /** Serialises every installAll() entry point: the worker loop, scheduleInstall and the
+     *  coordinator hook all reach it, and the hook bodies are check-then-act. */
+    private static final Object INSTALL_LOCK = new Object();
     private static volatile XC_MethodHook.Unhook loaderWatchHook;
     /** Every unhook handle, so the module can go completely inert once the gate is passed. */
     private static final java.util.List<XC_MethodHook.Unhook> ACTIVE_HOOKS =
@@ -160,7 +163,8 @@ public class IntuneHook implements IXposedHookLoadPackage {
                         return;
                     }
                 }
-                log("HOOK CHECK FAILED in " + pkg + " - missing: " + missingHooks());
+                log("HOOK CHECK FAILED in " + pkg + " - missing: " + missingHooks()
+                        + " (scanned " + inspected + " classes)");
                 unhookLoaderWatch();
             }
         }, "intunehook-installer");
@@ -169,6 +173,13 @@ public class IntuneHook implements IXposedHookLoadPackage {
     }
 
     private static boolean installAll() {
+        synchronized (INSTALL_LOCK) {
+            return installAllLocked();
+        }
+    }
+
+    /** Body of {@link #installAll()}; only ever entered with INSTALL_LOCK held. */
+    private static boolean installAllLocked() {
         if (!readFlags()) {
             // Hooking before the flags are known made every A/B run use the defaults.
             return false;
@@ -255,6 +266,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
         if (!hookedVerdict) sb.append(" isDeviceCompliant");
         if (!hookedXpose) sb.append(" isXposeDetected");
         if (!hookedAssess) sb.append(" assessComplianceState");
+        if (!hookedOriginState) sb.append(" originState");
         if (!hookedDialog) sb.append(" getManagedDialogDismissed");
         if (!hookedCoordinator) sb.append(" coordinator");
         return sb.toString().trim();
@@ -1115,10 +1127,14 @@ public class IntuneHook implements IXposedHookLoadPackage {
      */
     private static void appendDiag(String message) {
         synchronized (DIAG) {
-            DIAG.append(message).append('\n');
+            // Uptime prefix, because a hook that installs late is indistinguishable from one
+            // that installs on the first pass without a timestamp, and logcat does not carry
+            // this module's output on every framework.
+            DIAG.append(android.os.SystemClock.elapsedRealtime()).append("ms ")
+                    .append(message).append('\n');
             try {
                 boolean important = message.startsWith("hooked")
-                        || message.startsWith("all hooks")
+                        || message.startsWith("HOOK CHECK")
                         || message.startsWith("coordinator")
                         || message.startsWith("cleared");
                 long now = android.os.SystemClock.elapsedRealtime();
@@ -1131,7 +1147,9 @@ public class IntuneHook implements IXposedHookLoadPackage {
                     return;
                 }
                 if (DIAG.length() > 256 * 1024) {
-                    DIAG.setLength(0);
+                    // Keep the newest half. Clearing it first meant the next write replaced the
+                    // whole file with an empty string, so a long session lost every diagnostic.
+                    DIAG.delete(0, DIAG.length() / 2);
                 }
                 java.io.FileWriter w = new java.io.FileWriter(file, false);
                 try {
