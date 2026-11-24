@@ -59,34 +59,19 @@ Teams 不打包 MAM 实现，运行时从公司门户的 `base.apk` 加载这些
 
 ## 构建
 
-不需要 Gradle。`module/build.sh` 直接用 Android SDK 的 `aapt / d8 / zipalign / apksigner`：
+源码在 `src/`，用 Gradle 构建（需要 JDK 17+，SDK 34；`local.properties` 指向 Android SDK）：
 
 ```bash
-cd module && ./build.sh
-# -> module/build/IntuneHook.apk
+./gradlew assembleDebug
+# -> build/outputs/apk/debug/app-debug.apk
 ```
 
-> **Xposed API 桩不能进 dex。** 第一次构建把 `xposed-stubs/` 编译进了 APK，框架直接拒绝加载：
-> `E VectorLegacyBridge: Cannot load module: com.intunehook / The Xposed API classes are compiled into the module's APK.`
-> 现在脚本分两步：桩先编译到一个独立目录，只作为 `-classpath`，并在 d8 之前断言 `build/classes/de` 不存在。
-
-依赖与可覆盖的环境变量：
-
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `ANDROID_SDK` | - | Android SDK 根目录 |
-| `API_LEVEL` | `34` | 用哪个 `platforms/android-N/android.jar` |
-| `BUILD_TOOLS` | `35.0.0` | build-tools 版本 |
-| `JAVA_BIG` | `java` | d8 与 apksigner 需要 Java 11+（`javac` 用 8 即可） |
-
-脚本第一次运行会生成 `module/intunehook.jks`（debug 用途，口令 `intunehook`）。正式分发请换自己的签名。
-
-Xposed API 用 `module/xposed-stubs/` 里的最小桩编译，**不打包进 APK**，运行时由框架提供。
+Xposed API 以 `compileOnly de.robv.android.xposed:api:82` 引入，来自 `https://api.xposed.info/`，**不打包进 APK**，运行时由框架提供。
 
 ## 安装与启用
 
 ```bash
-adb install -r module/build/IntuneHook.apk
+adb install -r build/outputs/apk/debug/app-debug.apk
 ```
 
 然后在 LSPosed 里：

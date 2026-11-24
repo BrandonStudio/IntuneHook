@@ -1,0 +1,32 @@
+plugins {
+    id "com.android.application" version "8.2.2"
+}
+
+android {
+    namespace "com.intunehook"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.intunehook"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    // Provided by the Xposed/LSPosed runtime; must not be packaged into the APK.
+    compileOnly "de.robv.android.xposed:api:82"
+}
