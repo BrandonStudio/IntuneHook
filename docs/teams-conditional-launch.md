@@ -169,9 +169,3 @@ frida 只用于验证。模块化时同一对钩子可以直接平移，但要�
    需要同时把它压成 `false`（该方法名未混淆，类名 `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint` 稳定）。
 2. frida 的 `Java.enumerateClassLoaders()` 在模块里要用 `XposedHelpers.findClass(name, classLoader)`
    配合遍历 `loadedApk.getClassLoader()` 来替代——因为 MAM 类来自公司门户 apk。
-
----
-
-## 8. 隐私
-
-本文档与脚本不含账号、租户、组织标识等任何个人信息；日志默认只打印方法名与布尔值，不打印 identity 内容。

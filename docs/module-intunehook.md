@@ -1,94 +1,94 @@
-# IntuneHook 模块（Xposed）
+# IntuneHook Module (Xposed)
 
-用 Xposed 形态实现 Teams 条件启动绕过。源码在 `module/`，构建产物 `module/build/IntuneHook.apk`。
+Implements the Teams conditional launch bypass in Xposed form. Source is under `module/`, and the build output is `module/build/IntuneHook.apk`.
 
-## 判定、origin 源状态与编排
+## Verdict, origin source state, and orchestration
 
-Teams 不打包 MAM 实现，运行时从公司门户的 `base.apk` 加载这些类（`MAMClassLoader`）。所以：
+Teams does not bundle the MAM implementation; at runtime it loads those classes from Company Portal's `base.apk` (`MAMClassLoader`). Therefore:
 
-- **判定本身**在 `com.microsoft.windowsintune.companyportal` 的进程里（`AbstractAppPolicyEndpoint.isDeviceCompliant`）；
-- **编排**（`PolicyChecker`、`o.ConstantsScionAnalyticsMessageType`、`InternalUserLocalSettings`）在 **Teams 进程**里执行，但类来自公司门户 apk。
+- **The verdict itself** runs in the `com.microsoft.windowsintune.companyportal` process (`AbstractAppPolicyEndpoint.isDeviceCompliant`);
+- **Orchestration** (`PolicyChecker`, `o.ConstantsScionAnalyticsMessageType`, `InternalUserLocalSettings`) executes in the **Teams process**, but the classes come from the Company Portal apk.
 
-实测过一个只有判定侧的版本：公司门户主进程里 `isDeviceCompliant` **零调用**，页面照旧。原因是协调器 `onPostResume` 在缓存字段 `processPartial != true` 时直接返回 false、不提交检查任务，所以判定侧根本不会被问到。因此模块两组都要有。
+A version with only the verdict side was tested: in the Company Portal main process, `isDeviceCompliant` had **zero calls**, and the pages were unchanged. The reason is that the coordinator's `onPostResume` returns false immediately when the cached field `processPartial != true`, without submitting the check task, so the verdict side is never asked. The module therefore needs both groups.
 
-## 钩子清单
+## Hook list
 
-| 包 | 类 / 方法 | 改为 | 作用 |
+| Package | Class / method | Changed to | Purpose |
 |---|---|---|---|
-| companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune 侧的判定结论（`final`，内部组合下面两个） |
-| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | 判定输入之一（Xposed 类查找） |
-| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | 判定输入之二（origin 状态） |
-| 任意含 MAM 的进程 | RASP 协调器：字段类型里声明了 `(boolean) → Future` 的方法（**按签名定位，不看名字**） | 返回已完成的 `Future(true)` | 让判定收敛，否则应用能启动但内容不加载 |
-| 任意含 MAM 的进程 | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | 去掉「获取访问权限」页（与判定无关的本地设置） |
-| 任意含 origin 的进程 | 经稳定类 `RootDetectionModule` 的绑定参数定位 `MamOriginState` 仓库；缓存读取和异步计算方法 | `false` | 在源头返回未检测到 origin/root，阻止产生 `RASP_ROOT_CHECK_FAILED` |
+| companyportal | `com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint#isDeviceCompliant(String)` | `true` | Intune-side verdict (`final`; internally combines the next two) |
+| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#isXposeDetected()` | `false` | One verdict input (Xposed class lookup) |
+| companyportal | `com.microsoft.omadm.apppolicy.MDMAppPolicyEndpoint#assessComplianceState(String)` | `true` | Second verdict input (origin state) |
+| Any process containing MAM | RASP coordinator: the method whose field type declares `(boolean) → Future` (**located by signature, not by name**) | Return a completed `Future(true)` | Make the verdict converge; otherwise the app starts but content does not load |
+| Any process containing MAM | `com.microsoft.intune.mam.client.app.InternalUserLocalSettings#getManagedDialogDismissed(identity)` | `true` | Removes the "Get access" page (a local setting unrelated to the verdict) |
+| Any process containing origin | Locate the `MamOriginState` repository through the binding parameter of the stable class `RootDetectionModule`; hook cache reads and async computation | `false` | Report no origin/root detected at the source, preventing `RASP_ROOT_CHECK_FAILED` |
 
-### 协调查器为什么按形状找
+### Why the coordinator is found by shape
 
-这条链路上**所有名字都会变**，实测对照：
+**Every name on this chain changes**, as measured:
 
 | | 5.0.7068.0 | 5.0.7137.0 |
 |---|---|---|
-| 队列构建入口 | `PolicyChecker.getInterfaceDescriptor` | `PolicyChecker.INotificationSideChannel` |
-| 协调器字段 | `SipHash128:o.ConstantsScionAnalytics` | `JcaSelectorConverter:o.discoverLazy` |
-| 协调器方法 | `onPostResume(boolean)` | `onSupportNavigateUp(boolean)` |
-| 协调器实现类 | `o.ConstantsScionAnalyticsMessageType` | `o.r8lambdaGc4uboerSWhT4Qj_o2kYkHFf50` |
+| Queue builder entry | `PolicyChecker.getInterfaceDescriptor` | `PolicyChecker.INotificationSideChannel` |
+| Coordinator field | `SipHash128:o.ConstantsScionAnalytics` | `JcaSelectorConverter:o.discoverLazy` |
+| Coordinator method | `onPostResume(boolean)` | `onSupportNavigateUp(boolean)` |
+| Coordinator implementation class | `o.ConstantsScionAnalyticsMessageType` | `o.r8lambdaGc4uboerSWhT4Qj_o2kYkHFf50` |
 
-所以两处都按签名匹配，不看名字：入口 = 参数 `(MAMIdentity, InternalAppPolicy, EnumSet)` 且返回 `Queue`；协调器 = 字段类型声明了 `(boolean) → Future` 的方法，方法名运行时取。
+So both are matched by signature, not by name: the entry has parameters `(MAMIdentity, InternalAppPolicy, EnumSet)` and returns `Queue`; the coordinator is the method whose field type declares `(boolean) → Future`, with the method name read at runtime.
 
-1. 从 `PolicyChecker` 的字段里挑出「类型声明了 `(boolean) → Future` 方法」的那个字段；
-2. 在 `PolicyChecker.getInterfaceDescriptor(...)` 里取出该字段的实例，拿实例的真实类名；
-3. 在实例类上钩那个方法（名字从反射结果里拿）。
+1. Pick the field of `PolicyChecker` whose type declares a `(boolean) → Future` method;
+2. Retrieve that field's instance inside `PolicyChecker.getInterfaceDescriptor(...)` and take the instance's real class name;
+3. Hook that method on the instance class (its name comes from the reflection result).
 
-同时 `ClassLoader.loadClass` 回调里也按同一形状扫描（沿父类与接口查找），命中就立刻挂钩。发现的类名写入 `intunehook-coordinator.txt`，之后每次启动直接用它。
+The `ClassLoader.loadClass` callback also scans by the same shape (walking superclasses and interfaces) and hooks immediately on a hit. The discovered class name is written to `intunehook-coordinator.txt` and used directly on subsequent starts.
 
-### 一个必须注意的语义坑
+### A semantic pitfall to watch for
 
-「装上观察器」不等于「钩上了」。早期版本把二者混为一谈，日志打印 `watching getInterfaceDescriptor` 就置了成功标志，结果对外报 `all hooks installed` 而协调器从未被拦截，页面照拦。现在只有真正 `findAndHookMethod` 成功才置位。
+"Installed an observer" is not the same as "hooked". Early versions conflated the two: the log printed `watching getInterfaceDescriptor` and set the success flag, so the module reported `all hooks installed` while the coordinator was never intercepted and the pages were still blocked. Now the flag is set only when `findAndHookMethod` actually succeeds.
 
-## 5.0.7137.0 卡死的根因
+## Root cause of the 5.0.7137.0 hang
 
-旧实现只改 `isDeviceCompliant` 等判定结果，没有覆盖独立的 `MamOriginState` 生产线。新版 origin 检测结果会触发 `RASP_ROOT_CHECK_FAILED`；协调器的 `onReceive` 收到该通知后调用 `PolicyChecker` 的强制条件启动方法，后者执行 `Activity.recreate()`。重建再次触发检查，于是界面持续销毁和重建，表现为不弹不合规页但点击无法正常使用。
+The old implementation only changed verdict results such as `isDeviceCompliant` and did not cover the independent `MamOriginState` production line. In the new version the origin detection result triggers `RASP_ROOT_CHECK_FAILED`; when the coordinator's `onReceive` receives that notification it calls `PolicyChecker`'s forced conditional launch method, which executes `Activity.recreate()`. The rebuild triggers the check again, so the UI is continuously destroyed and recreated: the non-compliance page does not appear, but tapping no longer works normally.
 
-修复不是丢弃通知，而是在通知上游让 `MamOriginState.result=false`。稳定锚点是 `com.microsoft.intune.origin.dependencyinjection.modules.RootDetectionModule`：其绑定方法的参数类型就是混淆后的仓库实现。运行时从该参数取类，再按已核验的形状 hook 缓存读取与异步计算，源码不包含该实现类的混淆名。`com.microsoft.intune.origin.*` 也加入了类加载即时安装条件，避免首次计算先于 hook 完成。
+The fix is not to drop the notification but to make `MamOriginState.result=false` upstream of it. The stable anchor is `com.microsoft.intune.origin.dependencyinjection.modules.RootDetectionModule`: the parameter type of its binding method is the obfuscated repository implementation. At runtime the class is taken from that parameter, and the verified shapes are used to hook the cache read and async computation; the source does not contain the obfuscated name of that implementation class. `com.microsoft.intune.origin.*` was also added to the immediate-install-on-class-load condition, so the first computation cannot finish before the hook is in place.
 
-协调器的 `(boolean) -> Future` 方法改为 `beforeHookedMethod` 返回已完成的 `Future(true)`，不再让原始检查先运行、再仅覆盖返回值。5.0.7137.0 上冷启动验证为无强制重建、无 ANR，点击底部「团队」后 `selected=true`，页面正常切换。
+The coordinator's `(boolean) -> Future` method now returns a completed `Future(true)` from `beforeHookedMethod`, instead of letting the original check run first and only overriding the return value. Cold start on 5.0.7137.0 was verified to have no forced recreation and no ANR; after tapping "Teams" at the bottom, `selected=true` and the page switches normally.
 
-## 类加载器问题
+## Class loader problem
 
-`o.ConstantsScionAnalyticsMessageType` / `InternalUserLocalSettings` 这类来自公司门户 apk 的类，**不在 Teams 的默认 ClassLoader 上**。模块里 hook 了 `java.lang.ClassLoader#loadClass(String)`，把成功加载 `com.microsoft.intune.mam.*`、`com.microsoft.intune.origin.*` 或协调器的 loader 记录下来，再从这些 loader 里 `findClass`。这也是 frida 阶段必须 `enumerateClassLoaders()` 的同一个原因。
+Classes such as `o.ConstantsScionAnalyticsMessageType` / `InternalUserLocalSettings` come from the Company Portal apk and are **not on Teams' default ClassLoader**. The module hooks `java.lang.ClassLoader#loadClass(String)`, records the loaders that successfully load `com.microsoft.intune.mam.*`, `com.microsoft.intune.origin.*`, or the coordinator, and then calls `findClass` through those loaders. This is the same reason the Frida stage must use `enumerateClassLoaders()`.
 
-## 构建
+## Building
 
-源码在 `src/`，用 Gradle 构建（需要 JDK 17+，SDK 34；`local.properties` 指向 Android SDK）：
+Source is under `src/`, built with Gradle (requires JDK 17+, SDK 34; `local.properties` points to the Android SDK):
 
 ```bash
 ./gradlew assembleDebug
 # -> build/outputs/apk/debug/app-debug.apk
 ```
 
-Xposed API 以 `compileOnly de.robv.android.xposed:api:82` 引入，来自 `https://api.xposed.info/`，**不打包进 APK**，运行时由框架提供。
+The Xposed API is pulled in as `compileOnly de.robv.android.xposed:api:82` from `https://api.xposed.info/`; it is **not packaged into the APK** and is provided by the framework at runtime.
 
-## 安装与启用
+## Installing and enabling
 
 ```bash
 adb install -r build/outputs/apk/debug/app-debug.apk
 ```
 
-然后在 LSPosed 里：
+Then in LSPosed:
 
-1. 模块列表启用 **IntuneHook**；
-2. 作用域勾选两个包：`com.microsoft.windowsintune.companyportal` 与 `com.microsoft.teams`；
-3. 强制停止这两个应用，再重新打开 Teams。
+1. Enable **IntuneHook** in the module list;
+2. Check two packages in scope: `com.microsoft.windowsintune.companyportal` and `com.microsoft.teams`;
+3. Force-stop both apps, then reopen Teams.
 
-## 验证
+## Verification
 
-设备上的框架不会把模块日志转发到 logcat，它自己的日志只能在管理器界面里看。所以模块同时把诊断写到宿主应用的外部目录，adb 可直接读：
+The framework on the device does not forward module logs to logcat; its own logs can only be viewed in the manager UI. The module therefore also writes diagnostics to the host app's external directory, which adb can read directly:
 
 ```bash
 adb shell cat /sdcard/Android/data/com.microsoft.teams/files/diag.log
 ```
 
-正常加载时的内容：
+Contents during a normal load:
 
 ```
 loaded in com.microsoft.teams / com.microsoft.teams
@@ -102,28 +102,28 @@ hooked o.ConstantsScionAnalyticsMessageType.onPostResume (cached non-compliant f
 all hooks installed (com.microsoft.teams) in com.microsoft.teams
 ```
 
-最后几行是判断成败的关键：`coordinator instance` / `hooked ... onPostResume` 说明协调器被拦截，
-`cleared cached non-compliant flag (processPartial)` 说明缓存的那一步被放行，检查真的执行了。
-如果只有 `watching getInterfaceDescriptor` 而没有前面两行，说明协调器没被真正拦到。
+The last few lines are the key to judging success: `coordinator instance` / `hooked ... onPostResume` means the coordinator was intercepted,
+and `cleared cached non-compliant flag (processPartial)` means the cached step was let through and the check really ran.
+If only `watching getInterfaceDescriptor` appears without the two preceding lines, the coordinator was not actually intercepted.
 
-结果：合规拦截页不再出现，流程推进到 MAM 的生物识别步骤（`CompanyPortal/...BiometricActivity`，指纹验证），这是正常的 MAM 行为，不属于本模块的绕过范围。
+Result: the compliance block page no longer appears and the flow advances to MAM's biometric step (`CompanyPortal/...BiometricActivity`, fingerprint verification). This is normal MAM behavior and outside the scope of this module's bypass.
 
-## 已知限制
+## Known limitations
 
-- 协调器与 origin 仓库的混淆类名都随版本变化，当前通过运行时形状和稳定绑定类定位，不在源码写死；如果后续版本改变方法形状或绑定方式，仍需重新用 APK 校验。
-- 这是把本地结论写死，原始 origin 检查不会真的执行；服务端持有的设备状态不受影响。
-- 旧版验证环境为 Teams `1416/1.0.0.2026173602` + 公司门户 `5.0.7068.0`；本次回归环境为 Teams `1416/1.0.0.2026193004` + 公司门户 `5.0.7137.0`。
+- The obfuscated class names of the coordinator and the origin repository change between versions; they are currently located through runtime shape and stable binding classes and are not hard-coded in the source. If a later version changes the method shape or binding approach, it must still be re-verified against the APK.
+- This hard-codes a local conclusion; the original origin check does not actually run, and device state held by the server is unaffected.
+- The older verification environment was Teams `1416/1.0.0.2026173602` + Company Portal `5.0.7068.0`; the current regression environment is Teams `1416/1.0.0.2026193004` + Company Portal `5.0.7137.0`.
 
-## 关于 processPartial
+## About processPartial
 
-字段声明 `private volatile processPartial:Z`，构造函数里初始化为 **true**，含义是"上一次检查的结论是否合规"，另有 `calculateTag` 记时间戳。
+The field is declared `private volatile processPartial:Z` and initialized to **true** in the constructor; it means "whether the last check's conclusion was compliant", and `calculateTag` separately records a timestamp.
 
-所以冷启动时它本来是 true，第一次会真去检查。实测读到 false，是因为**第一次检查在模块钩子就绪之前就跑完**，把"不合规"缓存了进去，之后一直被短路。复位是为了把这一步重新放行；协调器聚合的不止 `isDeviceCompliant` 一项，检查完成可能再次写回 false，所以复位设了每进程 40 次的上限，避免反复触发检查。
+So on a cold start it is true and the first check really runs. The observed false value occurs because **the first check finished before the module hooks were ready**, caching "non-compliant", after which it was always short-circuited. The reset lets that step through again; the coordinator aggregates more than just `isDeviceCompliant`, and a completed check may write false again, so the reset is capped at 40 times per process to avoid repeatedly triggering checks.
 
-## 关于内存
+## About memory
 
-早期实现有三个分配热点，实测引发过 `OutOfMemoryError`（栈落在 `GenericSignatureParser.scanIdentifier` 与 `StringBuilder`）：
+The early implementation had three allocation hotspots that were observed to cause `OutOfMemoryError` (stack in `GenericSignatureParser.scanIdentifier` and `StringBuilder`):
 
-1. `ClassLoader.loadClass` 回调里对**每个**加载的类做反射，现改为跳过 `java./android./androidx./kotlin/com.google.` 前缀，并且整进程最多检查 400 个类；
-2. 每次命中都新起线程，现改为同一时刻只允许一个安装线程；
-3. 每写一行日志就整文件重写，现改为非关键日志 750ms 节流一次。
+1. The `ClassLoader.loadClass` callback reflected on **every** loaded class; it now skips the `java./android./androidx./kotlin/com.google.` prefixes and inspects at most 400 classes per process;
+2. Every hit started a new thread; it now allows only one install thread at a time;
+3. Every log line rewrote the whole file; non-critical logs are now throttled to once per 750 ms.
