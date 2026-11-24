@@ -622,14 +622,6 @@ public class IntuneHook implements IXposedHookLoadPackage {
                                     }
                                 }
                                 appLoader = loader;
-                                if (!coordinatorUnavailable && !hookedCoordinator
-                                        && readCoordinatorCache() != null) {
-                                    // The loader is known now, so the cached name can be
-                                    // resolved directly instead of scanning loaded classes.
-                                    if (hookCoordinatorFromCache()) {
-                                        scanAllowed = false;
-                                    }
-                                }
                                 if (!allHooked()) {
                                     scheduleInstall();
                                 }
