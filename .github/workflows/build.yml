@@ -2,13 +2,15 @@ name: Build
 
 on:
   push:
-    paths-ignore:
+    paths-ignore: &paths-ignore
       - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.editorconfig'
   pull_request:
     branches: [ "main" ]
-    paths-ignore:
-      - '**.md'
-
+    paths-ignore: *paths-ignore
 
 jobs:
   build:
@@ -25,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           java-version: '17'
           distribution: 'temurin'
