@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace "com.intunehook"
+    namespace "bs.intunehook"
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.intunehook"
+        applicationId "bs.intunehook"
         minSdk 26
         targetSdk 34
         versionCode 1

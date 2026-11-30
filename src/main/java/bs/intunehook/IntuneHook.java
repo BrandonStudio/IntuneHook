@@ -1,4 +1,4 @@
-package com.intunehook;
+package bs.intunehook;
 
 import android.util.Log;
 
@@ -1176,7 +1176,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
                 Object sys = getCtx.invoke(thread);
                 if (sys instanceof android.content.Context) {
                     ctx = ((android.content.Context) sys)
-                            .createPackageContext("com.intunehook", 0);
+                            .createPackageContext("bs.intunehook", 0);
                 }
             }
             if (ctx == null) {
