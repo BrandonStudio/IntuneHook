@@ -49,7 +49,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static final String TAG = "IntuneHook";
 
     private static final String PKG_COMPANY_PORTAL = "com.microsoft.windowsintune.companyportal";
-    private static final String PKG_TEAMS = "com.microsoft.teams";
+    // private static final String PKG_TEAMS = "com.microsoft.teams";
 
     private static final String CLS_ENDPOINT =
             "com.microsoft.intune.mam.client.ipc.AbstractAppPolicyEndpoint";
@@ -126,9 +126,10 @@ public class IntuneHook implements IXposedHookLoadPackage {
             return;
         }
         final String pkg = lpparam.packageName;
-        if (!PKG_COMPANY_PORTAL.equals(pkg) && !PKG_TEAMS.equals(pkg)) {
-            return;
-        }
+        // if (!PKG_COMPANY_PORTAL.equals(pkg) && !PKG_TEAMS.equals(pkg)) {
+        //     return;
+        // }
+        // TODO: scope guard, TBD.
 
         appLoader = lpparam.classLoader;
         readFlags();

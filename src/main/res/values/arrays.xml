@@ -3,5 +3,6 @@
     <string-array name="xposed_scope">
         <item>com.microsoft.windowsintune.companyportal</item>
         <item>com.microsoft.teams</item>
+        <item>com.microsoft.office.outlook</item>
     </string-array>
 </resources>

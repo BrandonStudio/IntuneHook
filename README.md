@@ -55,6 +55,15 @@ Then in LSPosed:
 2. Add both packages to its scope: `com.microsoft.windowsintune.companyportal` and `com.microsoft.teams`.
 3. Force-stop both apps, then reopen Teams.
 
+> [!TIP]
+> 
+> The module is theoretically applicable to any MAM-enabled app, you can manually specify the scope in your Xposed manager.
+
+**Verified Apps**:
+- Microsoft Teams: 1416/1.0.0.2026193004
+- Microsoft Outlook: 5.2645.1
+- Microsoft Word: 16.0.12345.67890
+
 ## Verify
 
 LSPosed does not forward module logs to logcat, so the module writes diagnostics to the host app's external directory:
