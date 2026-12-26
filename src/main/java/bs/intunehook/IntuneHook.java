@@ -119,6 +119,7 @@ public class IntuneHook implements IXposedHookLoadPackage {
     private static volatile int resets;
     private static final int MAX_RESETS = 40;
     private static volatile boolean hookedDialog;
+    private static volatile boolean hookedDeviceHealth;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -238,6 +239,9 @@ public class IntuneHook implements IXposedHookLoadPackage {
         }
         if (!hookedDialog) {
             hookedDialog = hookDialogDismissed();
+        }
+        if (!hookedDeviceHealth) {
+            hookedDeviceHealth = hookDeviceHealth();
         }
         boolean ok = allHooked();
         if (ok && !checkReported) {
@@ -542,6 +546,53 @@ public class IntuneHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             log("cannot hook the coordinator method on " + cls.getName() + ": " + t);
         }
+    }
+
+    /**
+     * o.TypeAdapters4 is the device-origin use case. MAM check-in computes DeviceHealth from
+     * setTitleMarginEnd(package) directly (not through MDMAppPolicyEndpoint.assessComplianceState),
+     * and the MAM service blocks a COMPLIANT response when DeviceHealth is true. Force healthy.
+     */
+    private static boolean hookDeviceHealth() {
+        Class<?> cls = findClass("o.TypeAdapters4");
+        if (cls == null) {
+            return false;
+        }
+        int hooked = 0;
+        for (Method m : cls.getDeclaredMethods()) {
+            try {
+                if ("setTitleMarginEnd".equals(m.getName())
+                        && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0] == String.class
+                        && m.getReturnType() == boolean.class) {
+                    m.setAccessible(true);
+                    remember(XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            countCall();
+                            param.setResult(Boolean.FALSE);
+                        }
+                    }));
+                    hooked++;
+                    log("hooked o.TypeAdapters4.setTitleMarginEnd -> false (DeviceHealth)");
+                } else if ("CodeMarkerManager1".equals(m.getName())
+                        && m.getParameterTypes().length == 0
+                        && m.getReturnType() == boolean.class) {
+                    m.setAccessible(true);
+                    remember(XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(Boolean.FALSE);
+                        }
+                    }));
+                    hooked++;
+                    log("hooked o.TypeAdapters4.CodeMarkerManager1 -> false");
+                }
+            } catch (Throwable t) {
+                log("cannot hook TypeAdapters4." + m.getName() + ": " + t);
+            }
+        }
+        return hooked > 0;
     }
 
     /**
