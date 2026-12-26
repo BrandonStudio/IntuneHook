@@ -62,7 +62,6 @@ Then in LSPosed:
 **Verified Apps**:
 - Microsoft Teams: 1416/1.0.0.2026193004
 - Microsoft Outlook: 5.2645.1
-- Microsoft Word: 16.0.12345.67890
 
 ## Verify
 
