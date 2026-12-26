@@ -93,3 +93,7 @@ If only `watching getInterfaceDescriptor` appears, the coordinator was observed 
 - Local hooks cannot affect checks or device state held server-side. A server-issued wipe is out of scope.
 - Obfuscated class and method names change between releases. The module resolves them at runtime, but a future change in method shape or binding may require re-analysis against the APK.
 - Verified against Teams `1416/1.0.0.2026173602` + Company Portal `5.0.7068.0`, and Teams `1416/1.0.0.2026193004` + Company Portal `5.0.7137.0`.
+
+## See Also
+You may also be interested in:
+- [AuthenticatorHook](https://github.com/BrandonStudio/AuthenticatorHook) — Xposed module to bypass Microsoft Authenticator's root detection and device checks.
